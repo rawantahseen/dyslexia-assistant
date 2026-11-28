@@ -24,8 +24,7 @@ all_words = {w for w in all_words
 
 # Filter 2 — minimum zipf threshold
 # zipf < 1.5 means the word appears less than once per 30 million words
-# These are so rare that no frequency dataset reliably covers them
-# and your users will almost never encounter them
+
 all_words = {w for w in all_words 
              if zipf_frequency(w, 'en') >= 1.5}
 
