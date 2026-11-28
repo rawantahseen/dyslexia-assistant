@@ -1,495 +1,360 @@
-# Dyslexia Assistant — NLP Text Simplification System
+# DECODE — Dyslexia Reading Assistant
 
-An end-to-end NLP pipeline that scores word-level reading difficulty for dyslexic users and simplifies text using LLM-based generation with Minimum Bayes Risk (MBR) re-ranking.
+An end-to-end NLP system that finds the words and sentences in English text that are hardest for readers with dyslexia, rewrites them in simpler language without changing their meaning, and shows the result in a dyslexia-friendly web interface.
+
+Graduation project, Faculty of Engineering, Mansoura University (Computer and Communication Engineering), 2026.
 
 ---
 
-## Table of Contents
+## Contents
 
 - [Overview](#overview)
-- [Architecture](#architecture)
+- [Pipeline](#pipeline)
 - [Components](#components)
-  - [Difficulty Model](#1-difficulty-model)
-  - [Difficulty Scorer](#2-difficulty-scorer)
-  - [Text Simplifier](#3-text-simplifier)
-  - [API](#4-api)
-- [Setup & Installation](#setup--installation)
-- [API Reference](#api-reference)
-- [Model Training](#model-training)
-- [Design Decisions](#design-decisions)
-- [Known Limitations & Future Work](#known-limitations--future-work)
+  - [1. Word difficulty model](#1-word-difficulty-model)
+  - [2. Difficulty scorer](#2-difficulty-scorer)
+  - [3. Text simplifier](#3-text-simplifier)
+  - [4. API](#4-api)
+  - [5. Web interface](#5-web-interface)
+- [Repository layout](#repository-layout)
+- [Setup](#setup)
+- [API reference](#api-reference)
+- [Retraining the difficulty model](#retraining-the-difficulty-model)
+- [Design decisions](#design-decisions)
+- [Limitations and future work](#limitations-and-future-work)
 
 ---
 
 ## Overview
 
-The Dyslexia Assistant tackles a two-stage problem:
+The system solves two linked problems:
 
-1. **Difficulty Estimation** — Score each word in a text on a 0–10 dyslexia difficulty scale using a fine-tuned BERT + linguistic feature hybrid model.
-2. **Text Simplification** — Replace difficult sentences with LLM-generated alternatives, selected via MBR re-ranking across a prompt × temperature grid.
+1. **Difficulty estimation.** Each content word is scored from 0 to 10 for how hard it is for a dyslexic reader, using a BERT + linguistic-feature hybrid regressor.
+2. **Targeted simplification.** Only sentences that contain hard words are sent to an LLM. Several candidate rewrites are generated, filtered by two safety gates (contradiction and semantic similarity), and the best one is chosen with a multi-objective, MBR-style cost function.
 
-The system is grounded in dyslexia research literature (Ziegler & Goswami 2005, Snowling 2000, Dehaene 2009) and uses a composite difficulty label derived from orthographic, phonological, and psycholinguistic signals.
+Readability and meaning preservation are treated as co-equal constraints: a rewrite that is simpler but changes the meaning is rejected.
+
+The difficulty label is built from the psycholinguistic literature on dyslexia (Ziegler & Goswami 2005, Snowling 2000, Dehaene 2009, Perfetti & Hart 2002, among others). It is a **formula**, not human ratings. See [Design decisions](#design-decisions) and [Limitations](#limitations-and-future-work).
 
 ---
 
-## Architecture
+## Pipeline
 
 ```
-Input Text
-    │
-    ▼
-┌─────────────────────────────┐
-│     /analyze endpoint       │
-│  find_difficult_words_in_   │
-│  text() → word-level scores │
-└────────────┬────────────────┘
-             │
-             ▼
-┌─────────────────────────────┐
-│     /simplify endpoint      │
-│  simplify_targeted()        │
-│  • Split into sentences     │
-│  • Skip easy sentences      │
-│  • Score hard sentences     │
-└────────────┬────────────────┘
-             │
-             ▼
-┌─────────────────────────────────────────────────────┐
-│              Candidate Generation                   │
-│  5 prompts × 5 temperatures = 25-combo grid        │
-│  Round-robin sampling → n_candidates generated     │
-└────────────┬────────────────────────────────────────┘
-             │
-             ▼
-┌─────────────────────────────────────────────────────┐
-│              Candidate Filtering                    │
-│  1. NLI contradiction gate (DeBERTa cross-encoder) │
-│  2. Bi-encoder semantic similarity threshold        │
-│  3. Must be simpler than original (tail difficulty) │
-└────────────┬────────────────────────────────────────┘
-             │
-             ▼
-┌─────────────────────────────────────────────────────┐
-│              MBR Re-ranking                         │
-│  score = 0.55 * tail_difficulty/10                 │
-│        + 0.35 * (1 - similarity)²                  │
-│        + 0.10 * length_penalty                     │
-└────────────┬────────────────────────────────────────┘
-             │
-             ▼
-        Best Candidate → /process response
+Input text
+   │
+   ▼
+Sentence segmentation ──► word-level difficulty scoring (BERT + 15 features)
+   │
+   ▼
+Tail-aware sentence score = 0.6 × mean + 0.4 × 90th percentile
+   │
+   ├─ sentence < 5 words, or score < 4.5 ──► passed through unchanged
+   │
+   ▼  (hard sentences only)
+Semantic clustering of near-duplicate hard sentences (cosine ≥ 0.82)
+   │   only the hardest sentence of each cluster goes to the LLM
+   ▼
+Paragraph batching of moderately hard neighbours
+   │   (combined < 70 words, max difficulty < 5.8)
+   ▼
+Candidate generation — LLaMA-3.3-70B via Groq
+   │   6 system prompts × 5 temperatures, round-robin
+   │   Phase 1: 3-candidate probe → early exit if one is good (tail score < 3.2)
+   │   Phase 2: remaining candidates only if the probe found nothing good
+   ▼
+Safety gates (batched)
+   │   1. NLI contradiction gate   (DeBERTa-v3 cross-encoder, reject if P(contradiction) > 0.6)
+   │   2. Semantic similarity gate (MiniLM, adaptive threshold 0.45–0.65)
+   │   3. Must be simpler than the original (tail difficulty strictly lower)
+   ▼
+MBR-style re-ranking (lowest composite cost wins)
+   │   3-tier fallback: valid and simpler → valid → most similar candidate
+   ▼
+Reassembly in original order ──► /process response ──► web interface
 ```
 
 ---
 
 ## Components
 
-### 1. Difficulty Model
+### 1. Word difficulty model
 
-**File:** `train_difficulty_model.ipynb`
+**Files:** `ai/models/build_dataset.ipynb` (dataset, label formula, training)
 
-A hybrid regression model trained to predict a composite dyslexia difficulty score (0–10) for individual English words.
+A hybrid regressor that predicts a difficulty score (0–10) for a single English word.
 
-#### Architecture
+**Architecture**
 
 ```
-BERT (bert-base-uncased)
-    │
-    ├── [CLS] embedding (768-dim)
-    │
-    └── concat with 11 linguistic features
-            │
-            ▼
-        Linear(779, 256) → ReLU → Dropout(0.4)
-        Linear(256, 64)  → ReLU → Dropout(0.2)
-        Linear(64, 1)    → scalar score
+bert-base-uncased  ──► [CLS] embedding (768)
+                                   │
+15 standardised linguistic features (15) ──► concat (783)
+                                   │
+              Linear(783→256) → ReLU → Dropout(0.4)
+              Linear(256→64)  → ReLU → Dropout(0.2)
+              Linear(64→1)    → difficulty score, clipped to [0, 10]
 ```
 
-#### Training Data
+The word is tokenised together with a short WordNet context sentence (usage example, else definition, else the word itself), max length 64.
 
-- **SUBTLEX-US** — word frequency + part-of-speech
-- **AoA_51715** — age of acquisition, phoneme count (Nphon), frequency per million
-- **Brysbaert Concreteness Ratings** — abstract vs. concrete word axis
-- **WordNet** — context sentences for BERT's word-in-context input
+**Data.** About 43,000 English words, built from three sources and stratified by Zipf frequency so that easy, moderate and rare words are all represented:
 
-Dataset size after merge: ~30,384 words
+| Source | Used for |
+|---|---|
+| SUBTLEX-US | Frequency, dominant part of speech |
+| Kuperman et al. (2012) AoA norms | Age of acquisition |
+| Brysbaert et al. (2014) concreteness norms | Concreteness |
+| WordNet | Context sentences for BERT |
+| `wordfreq` | Zipf frequency (also the runtime fallback) |
 
-#### Composite Difficulty Label
+Missing AoA and concreteness values are filled by linear regression (not by the mean).
 
-The target label is a weighted sum of research-backed features, not human ratings. This makes the label deterministic and the model achieve R² ≈ 0.98.
+**The 15 linguistic features:** word length, syllable count, confusable letters (b/d/p/q), vowel ratio, silent-letter count, irregular-grapheme count, consonant clusters, phoneme count, orthographic neighbourhood size, average bigram frequency, morpheme count, Zipf frequency, age of acquisition, concreteness, part-of-speech code. Neighbourhood size and bigram frequency are precomputed and stored as lookup pickles for O(1) inference.
 
-| Component | Weight | Research Basis |
-|---|---|---|
-| Irregular grapheme (ough, tion…) | 0.15 | Ziegler & Goswami (2005) |
-| Consonant clusters | 0.13 | Snowling (2000) |
-| Silent letters (kn, gh, mb…) | 0.10 | BDA research |
-| Syllable count | 0.10 | WM capacity |
-| Word frequency (inverse) | 0.12 | SUBTLEX |
-| Concreteness (inverse) | 0.11 | Paivio dual coding theory |
-| Confusable letters (b/d/p/q) | 0.08 | Dehaene (2009) |
-| Age of acquisition | 0.08 | Kuperman norms |
-| Word length | 0.08 | Visual crowding |
-| Vowel ratio (inverse) | 0.05 | Phonological chunking |
+**Difficulty label.** A weighted sum of the rescaled features, multiplied by 10. The orthographic penalty is multiplied by a *familiarity factor* so that common irregular words ("knight", "though") are not over-penalised:
 
-#### Training Configuration
+```
+familiarity_factor     = 1 − min(zipf / 6, 1) × 0.4
+orthographic_component = (irregular×0.12 + silent×0.08 + clusters×0.10 + confusable×0.06) × familiarity_factor
+
+score = orthographic_component
+      + syllables×0.09 + nphon×0.04 + length×0.07 + vowel_diff×0.07
+      + bigram_diff×0.04 + ortho_diff×0.03 + morphemes×0.04
+      + freq_diff×0.15 + aoa_diff×0.07 + conc_diff×0.06
+```
+
+Frequency carries the largest single weight (0.15). All terms are rescaled to [0, 1] first (see the notebook, cell 6).
+
+**Training configuration**
 
 | Parameter | Value |
 |---|---|
-| Base model | bert-base-uncased |
-| Bottom 6 BERT layers | frozen |
-| Optimizer | AdamW (encoder lr=2e-5, head lr=1e-3) |
-| Scheduler | Linear warmup (20% steps) |
-| Batch size | 64 |
-| Epochs | 15 |
-| Best val R² | 0.9849 |
-| Best val MSE | 0.0163 |
+| Base model | `bert-base-uncased`, lowest 4 layers frozen |
+| Optimiser | AdamW; encoder lr 2e-5 (weight decay 0.05), head lr 1e-3 (weight decay 1e-4) |
+| Schedule | Linear warm-up over the first 20% of steps, then linear decay |
+| Batch size / max epochs | 64 / 20, early stopping with patience 4 on validation R² |
+| Gradient clipping | 0.5 |
+| Split | 80/20, fixed seed (42) |
 
----
+**Result (as reported in the project thesis):** best validation R² = 0.9870 and MSE = 0.0141 (epoch 10 of 14, early-stopped). These numbers measure how well the network reproduces the **formula-derived labels**. They do not measure agreement with human ratings of difficulty. The same split was used for early stopping and checkpoint selection, so the figures are slightly optimistic.
 
-### 2. Difficulty Scorer
+### 2. Difficulty scorer
 
-**File:** `difficulty_scorer.py`
+**File:** `ai/models/difficulty_scorer.py`
 
-Runtime inference module. Loads the trained model once and exposes a cached word-scoring API.
-
-#### Linguistic Features (11 total)
-
-```python
-LINGUISTIC_COLS = [
-    'word_length', 'syllable_count', 'confusable_letters',
-    'vowel_ratio', 'has_silent_letter', 'has_irregular_grapheme',
-    'consonant_clusters', 'Dom_PoS_SUBTLEX', 'Nphon', 'Freq_pm',
-    'concreteness'
-]
-```
-
-Lookup tables used at runtime:
-- `nphon_lookup` — phoneme count from AoA dataset
-- `freq_lookup` — frequency per million from AoA dataset
-- `pos_lookup` — dominant PoS from SUBTLEX
-- `conc_lookup` — concreteness rating from Brysbaert et al.
-
-Frequency fallback: `wordfreq` library (covers OOV words)
-
-#### Caching
-
-```python
-@lru_cache(maxsize=4096)
-def _score_word_cached(word_lower: str):
-    ...
-```
-
-LRU cache with 4096 entries. Avoids redundant BERT forward passes for repeated words across a document. Cache key is lowercased word.
-
-#### Public API
+Runtime inference. Loads the trained model, scaler and lookup tables once and exposes a cached scoring API.
 
 ```python
 score_word_bert(word: str) -> dict
-# Returns: difficulty_score (0-10), difficulty_level, reasons, features
+# difficulty_score (0–10), difficulty_level, syllables, reasons, features
 
 find_difficult_words_in_text(text: str, threshold: float = 5.0) -> dict
-# Returns: all_scored (every content word), difficult_words (above threshold)
+# all_scored (every content word), difficult_words (at or above threshold, sorted)
 ```
 
-Stop words, punctuation, and words ≤ 2 characters are skipped automatically.
+- Difficulty levels: Easy < 2.5, Medium 2.5–5, Hard 5–7, Very Hard ≥ 7.
+- Stop words, punctuation and very short tokens are skipped.
+- An LRU cache (4,096 entries, keyed on the lower-cased word) avoids repeated BERT passes.
+- Out-of-vocabulary words get neutral fallback feature values.
+- The API calls this function with `threshold=4.5`; the default in the function signature is 5.0.
 
----
+### 3. Text simplifier
 
-### 3. Text Simplifier
+**File:** `ai/services/simplifier_groq.py`
 
-**File:** `simplifier_groq.py`
+**Generation.** LLaMA-3.3-70B (`llama-3.3-70b-versatile`) through the Groq API, called asynchronously.
 
-MBR-based simplification engine using LLaMA-3.3-70B via Groq.
+| # | Prompt strategy |
+|---|---|
+| 1 | Word-level substitution, sentence structure preserved |
+| 2 | Break long sentences into short subject-verb-object sentences |
+| 3 | Full rewrite in everyday English (about a grade-6 level) |
+| 4 | Convert passive to active voice |
+| 5 | Length-preserving substitution, no added explanations |
+| 6 | Domain-preserving: keep technical terms and add a short parenthetical explanation |
 
-#### Difficulty Scoring: Tail-Aware Metric
+Temperatures: 0.1, 0.3, 0.7, 1.0, 1.2, combined with the prompts round-robin so every prompt is represented even with few candidates. When the difficulty scorer has flagged specific hard words, every prompt gets a suffix telling the model to replace those words and not to introduce new long or uncommon ones.
 
-```python
-score = 0.6 * mean(word_scores) + 0.4 * percentile(word_scores, 90)
+**Tail-aware difficulty.** `0.6 × mean(word scores) + 0.4 × 90th percentile`. A sentence with one very hard word is not treated as easy just because its average is low, and the percentile avoids the instability of the maximum.
+
+**Safety gates**
+
+1. *NLI contradiction gate.* `cross-encoder/nli-deberta-v3-small`; the original is the premise and the candidate is the hypothesis. A candidate is rejected if P(contradiction) > 0.6. Only contradiction blocks, because a valid simplification is usually *neutral*, not strictly entailed.
+2. *Semantic similarity gate.* `paraphrase-MiniLM-L3-v2`, cosine similarity to the original. The threshold starts at 0.65 and relaxes for longer sentences (up to −0.10) and harder sentences (up to −0.08), with a floor of 0.45.
+3. *Must improve.* The candidate's tail difficulty must be strictly lower than the original's.
+
+Both gates are evaluated in batched calls. Difficulty scoring is deferred until a candidate has passed both gates.
+
+**MBR-style re-ranking.** The candidate with the lowest composite cost is chosen:
+
+```
+cost = 0.50 × (tail_difficulty / 10)
+     + 0.30 × (1 − similarity)²
+     + 0.08 × length_penalty          # growth beyond the original length
+     + 0.08 × introduction_penalty    # 0.04 per new hard word the original did not contain
+     + 0.04 × roundtrip_penalty       # original hard words silently dropped, not replaced
 ```
 
-Standard mean-based scoring misses sentences where one buried hard word stalls a dyslexic reader. The p90 blend penalises candidates that preserve even one very hard word without going to the variance-unstable max.
+If no candidate passes, a three-tier fallback guarantees an output: (1) valid and simpler, (2) valid but not simpler, (3) the candidate most similar to the original.
 
-#### Prompt × Temperature Grid
+**Document-level optimisations** (all aimed at fewer LLM calls):
 
-```
-5 prompts × 5 temperatures = 25 candidate slots
+| Mechanism | Setting |
+|---|---|
+| Two-phase generation | Probe of 3; early exit if tail difficulty < 3.2 |
+| Semantic clustering | Agglomerative, average linkage, cosine ≥ 0.82; one LLM call per cluster |
+| Paragraph batching | Combined < 70 words and max difficulty < 5.8 |
+| Document call budget | `min(15 + 3 × n_hard_sentences, 80)`, 3–8 candidates per sentence |
+| Concurrency | At most 2 simultaneous Groq calls |
+| Cache | In-process, keyed on (text, similarity threshold) |
 
-Prompts:
-  P1 — Word-level substitution only (conservative)
-  P2 — Sentence restructuring (break long sentences)
-  P3 — Full rewrite, grade-8 vocabulary
-  P4 — Active voice conversion
-  P5 — Concise rewrite, no padding
-
-Temperatures: [0.1, 0.3, 0.7, 1.0, 1.2]
-```
-
-Combos are sampled in round-robin order across prompts, so all 5 strategies are represented regardless of `n_candidates`.
-
-#### Candidate Filtering
-
-**Stage 1 — NLI Contradiction Gate**
-
-Model: `cross-encoder/nli-deberta-v3-small` (~86 MB, ~40 ms/pair on CPU)
-
-```python
-# Only BLOCK on contradiction — not require entailment
-# Valid simplifications are NEUTRAL (paraphrase), not strictly entailed
-if contradiction_score >= 0.6:
-    flagged = 'nli_contradiction'
-```
-
-**Stage 2 — Semantic Similarity**
-
-Model: `paraphrase-MiniLM-L3-v2` (bi-encoder, fast)
-
-Threshold is adaptive — relaxed for longer/harder sentences:
-
-```python
-threshold = base - 0.10 * length_factor - 0.08 * difficulty_factor
-# Hard floor: 0.45
-```
-
-**Stage 3 — Must Improve**
-
-Candidate is only valid if `tail_difficulty < original_score`.
-
-#### MBR Re-ranking
-
-```python
-combined_score(c) = 0.55 * (tail_difficulty / 10.0)
-                  + 0.35 * (1 - similarity) ** 2   # squared penalty
-                  + 0.10 * max(0, length_ratio - 1.0)
-```
-
-Squared similarity penalty: compresses cost for near-similar candidates, amplifies it for large semantic drift — matching how dyslexic readers experience paraphrased text.
-
-#### Targeted Mode
-
-`simplify_targeted()` routes sentences through the pipeline selectively:
-
-- Sentences < 5 words → pass through unchanged
-- Sentence difficulty < `difficulty_threshold` (default 3.5) → pass through
-- Hard sentences → identify specific hard words → inject as CRITICAL targets into prompts → simplify
-
-This avoids unnecessary Groq API calls on already-easy text.
-
----
+**Routing.** `simplify_targeted()` passes a sentence through unchanged if it has fewer than 5 words or its tail difficulty is below the threshold (default 4.5).
 
 ### 4. API
 
-**File:** `api.py`  
-**Framework:** FastAPI
-
-#### Endpoints
+**File:** `backend/api.py` (FastAPI)
 
 | Method | Path | Description |
 |---|---|---|
 | GET | `/` | Health check |
-| POST | `/analyze` | Word-level difficulty analysis |
-| POST | `/simplify` | Text simplification only |
-| POST | `/process` | Full pipeline: analyze → simplify → diff |
+| POST | `/analyze` | Word-level difficulty analysis of the input |
+| POST | `/simplify` | Simplification only, with re-ranking metadata |
+| POST | `/process` | Full pipeline: analyse, simplify, analyse again, diff |
+| POST | `/define` | Shortest WordNet definition of a word (fetched on hover by the UI) |
 
-#### `/analyze` Response
+All endpoints take `{"text": "..."}`. CORS is open for development.
 
-```json
-{
-  "summary": {
-    "total_content_words": 42,
-    "hard_word_count": 8,
-    "hard_word_density": 19.0,
-    "weighted_difficulty": 6.83,
-    "p90_score": 7.41,
-    "hardest_word": "indemnification",
-    "hardest_word_score": 8.23,
-    "reading_level": "Challenging"
-  },
-  "hard_words": [...]
-}
-```
+Reading level (from hard-word density): Easy < 5%, Moderate 5–15%, Challenging 15–30%, Very Difficult ≥ 30%.
 
-Reading level thresholds:
+`/process` returns the original and simplified text, the hard words with syllables, definition, level and reasons, a `survived_words` list, `original_analysis` and `simplified_analysis` summaries, and an `improvement_summary` (reading level before and after, words eliminated, survived and introduced, density reduction and difficulty reduction).
 
-| hard_word_density | Level |
-|---|---|
-| < 5% | Easy |
-| 5–15% | Moderate |
-| 15–30% | Challenging |
-| ≥ 30% | Very Difficult |
+### 5. Web interface
 
-#### `/process` Response (developer mode)
+**Folder:** `docs/` (HTML5, CSS3, vanilla JavaScript, Bootstrap 5)
 
-```json
-{
-  "original": "...",
-  "simplified": "...",
-  "verdict": {
-    "label": "Highly effective — ...",
-    "hard_words_eliminated": 6,
-    "hard_words_survived": 2,
-    "hard_words_introduced": 1,
-    "density_reduction": "18.5%",
-    "difficulty_reduction": 1.72
-  },
-  "diff": {
-    "eliminated": ["myocardial", "infarction"],
-    "survived": [{"word": "cardiac", ...}],
-    "introduced": ["emergency"]
-  }
-}
-```
+- OpenDyslexic typeface for body text, generous line, letter and word spacing.
+- Three runtime-switchable colour themes: Classic Bone (warm cream), Dark Reading Mode (deep plum) and Soft Pastel. The choice is saved in `localStorage`.
+- Adjustable font size (16–22 px).
+- Original text with hard words highlighted; hovering a word shows syllables, a definition and why it was flagged.
+- Text-to-speech via the Web Speech API at a reduced rate (0.85).
+- Download of the result as a text file; responsive layout for mobile.
 
-Verdict thresholds:
-
-| Condition | Verdict |
-|---|---|
-| reduction ≥ 1.5 AND density drop ≥ 20% | Highly effective |
-| reduction ≥ 0.8 OR density drop ≥ 15% | Effective |
-| reduction ≥ 0.3 OR density drop ≥ 5% | Moderate |
-| introduced > eliminated | Ineffective |
-| else | Minimal |
+The frontend calls the API at `http://127.0.0.1:8000` (set in `docs/js/main.js`), so the backend must be running locally.
 
 ---
 
-## Setup & Installation
+## Repository layout
 
-### Prerequisites
-
-- Python 3.10+
-- CUDA-capable GPU (optional, CPU works for inference)
-- Groq API key
-
-### Install Dependencies
-
-```bash
-pip install fastapi uvicorn groq sentence-transformers transformers \
-            torch pyphen wordfreq textstat pandas openpyxl scikit-learn \
-            python-dotenv nltk
+```
+ai/
+  data/            source word lists (SUBTLEX-US, AoA norms, concreteness)
+  models/
+    build_dataset.ipynb        dataset construction, label formula, model training
+    difficulty_scorer.py       runtime scorer
+    difficulty_config_v2.json  model configuration and scaler parameters
+    *_lookup.pkl, scaler.pkl   precomputed lookup tables and feature scaler
+  services/
+    simplifier_groq.py         candidate generation, filtering, re-ranking, routing
+backend/
+  api.py                       FastAPI application
+docs/                          web interface
 ```
 
-### Data Files Required
+The trained weights (`difficulty_model_v2.pt`) are **not** stored in the repository because of their size.
 
-Place these in `ai/data/`:
+---
 
-| File | Source |
-|---|---|
-| `SUBTLEX-US frequency list with PoS and Zipf information.csv` | [SUBTLEX-US](http://crr.ugent.be/programs-data/subtitle-frequencies/subtlex-us) |
-| `AoA_51715_words.xlsx` | [Kuperman AoA norms](http://crr.ugent.be/archives/806) |
-| `concreteness.txt` | [Brysbaert et al.](https://github.com/ArtsEngine/concreteness) |
+## Setup
 
-### Model Weights
-
-Place `difficulty_model.pt` and `difficulty_config.json` in `ai/models/`.
-
-To train from scratch, run `train_difficulty_model.ipynb` on Colab (T4 GPU, ~55 min).
-
-### Environment Variables
+**Requirements:** Python 3.10 or newer, a Groq API key. A GPU is optional (CPU works for inference).
 
 ```bash
-# .env
+git clone https://github.com/rawantahseen/dyslexia-assistant
+cd dyslexia-assistant
+python -m venv venv && source venv/bin/activate
+pip install -r ai/requirements.txt
+```
+
+**Model weights.** Download `difficulty_model_v2.pt` and place it in `ai/models/`:
+
+> `<ADD DOWNLOAD LINK HERE>`
+
+Or train it yourself (see [Retraining](#retraining-the-difficulty-model)).
+
+**API key.** Create a `.env` file in the repository root:
+
+```bash
 GROQ_API_KEY=your_groq_api_key_here
 ```
 
-### Run the API
+**Run the backend** (first start takes several seconds while the models load):
 
 ```bash
-uvicorn api:app --host 0.0.0.0 --port 8000 --reload
+uvicorn backend.api:app --host 127.0.0.1 --port 8000 --reload
 ```
+
+**Open the interface** by opening `docs/index.html` in a browser (or serving the `docs/` folder with any static server).
 
 ---
 
-## API Reference
-
-### POST `/analyze`
+## API reference
 
 ```bash
-curl -X POST http://localhost:8000/analyze \
+# Word-level difficulty analysis
+curl -X POST http://127.0.0.1:8000/analyze \
   -H "Content-Type: application/json" \
   -d '{"text": "Myocardial infarction occurs when blood flow decreases."}'
-```
 
-### POST `/simplify`
-
-```bash
-curl -X POST http://localhost:8000/simplify \
+# Full pipeline
+curl -X POST http://127.0.0.1:8000/process \
   -H "Content-Type: application/json" \
-  -d '{"text": "The defendant, pursuant to the aforementioned contractual obligations..."}'
-```
+  -d '{"text": "Despite his trepidation, he acknowledged the inevitability of confronting his adversary."}'
 
-### POST `/process`
-
-```bash
-# Developer view (full diff)
-curl -X POST "http://localhost:8000/process" \
+# Word definition
+curl -X POST http://127.0.0.1:8000/define \
   -H "Content-Type: application/json" \
-  -d '{"text": "...", "user_view": false}'
-
-# User view (plain language summary)
-curl -X POST "http://localhost:8000/process" \
-  -H "Content-Type: application/json" \
-  -d '{"text": "...", "user_view": true}'
+  -d '{"text": "trepidation"}'
 ```
 
 ---
 
-## Model Training
+## Retraining the difficulty model
 
-To retrain the difficulty model:
-
-1. Open `train_difficulty_model.ipynb` in Google Colab
-2. Upload the three data files (SUBTLEX, AoA, concreteness)
-3. Run all cells (T4 GPU, ~55 min for 15 epochs)
-4. Download `difficulty_model.pt` and `difficulty_config.json`
-5. Place in `ai/models/`
-
-Training outputs checkpointed at best val R² epoch.
+1. Place the three data files in `ai/data/` (SUBTLEX-US list, `AoA_51715_words.xlsx`, `concreteness.txt`).
+2. Open `ai/models/build_dataset.ipynb` in Google Colab with a GPU runtime (the thesis run used a T4, about 6 minutes per epoch).
+3. Run all cells. Training saves the best checkpoint by validation R² to `difficulty_model_v2.pt`, along with the scaler parameters.
+4. Copy the weights, `difficulty_config_v2.json`, the scaler and the lookup pickles into `ai/models/`.
 
 ---
 
-## Design Decisions
+## Design decisions
 
-### Why a Composite Label Instead of Human Ratings?
+**Why a composite label instead of human ratings?** No dataset of word difficulty for dyslexic readers exists at the size needed. The formula is deterministic, covers the whole vocabulary and is traceable to published findings. The cost is that the model learns the formula, not human difficulty, which is why the validation R² should not be read as accuracy against real readers.
 
-Human AoA/difficulty ratings introduce annotation noise and are sparse. The composite label is deterministic, covers all 30K words without gaps, and is directly interpretable in terms of research-validated dyslexia difficulty factors. The trade-off is that the model learns to predict a formula — not actual human reading difficulty — but the formula itself is grounded in peer-reviewed research.
+**Why a frequency × orthography interaction?** An additive formula gives "knight" almost the same orthographic penalty as a rare word with the same spelling pattern. Dyslexic readers, like all readers, build whole-word recognition for frequent words, so the familiarity factor reduces the penalty for them. In the thesis ablation, removing it moved common irregular words such as "knight" and "though" into the upper Medium and Hard bands.
 
-### Why Tail-Aware Difficulty (p90 Blend)?
+**Why tail-aware difficulty?** One buried hard word can stall a reader even when the sentence average is low. The 90th percentile captures that without the instability of the maximum.
 
-Dyslexic readers don't struggle with the average word — they stall on the hardest word in a phrase. A sentence scoring mean=3.5 with one word at 8.5 is not simpler than one scoring mean=4.0 with max=5.0. The p90 blend (rather than max) avoids oversensitivity to unavoidable proper nouns or technical terms.
+**Why NLI as a gate and not a score?** Valid simplifications are paraphrases, which are neutral rather than entailed. Requiring entailment would reject most good candidates. Blocking only contradiction catches reversals ("patient recovered" to "patient died") that cosine similarity can miss.
 
-### Why NLI as a Gate (Not a Score)?
+**Why a squared similarity penalty?** Small drift in meaning costs little; large drift costs much more.
 
-Valid simplifications are paraphrases — semantically NEUTRAL, not ENTAILED. Requiring entailment would eliminate most good candidates. Blocking only CONTRADICTION (threshold=0.6) catches factual inversions ("patient recovered" → "patient died") that cosine similarity misses (~0.85 similarity on a medically opposite statement).
+**Why an adaptive similarity threshold?** Long or very hard sentences need heavier restructuring, which moves their embeddings further from the original. A fixed threshold would reject valid rewrites of exactly the sentences that need them.
 
-### Why Squared Similarity Penalty in MBR?
-
-Linear penalty: small and large similarity gaps cost proportionally.  
-Squared penalty: forgives minor drift (0.89 vs 0.87), strongly punishes large drift (0.90 vs 0.70). This matches the reading experience — slightly rephrased text is fine, heavily restructured text is disorienting.
-
-### Why Adaptive Similarity Threshold?
-
-Short simple sentences need minimal change → tight threshold.  
-Long complex sentences inherently require structural changes that move embeddings → the bi-encoder threshold is relaxed. Without adaptation, the filter would kill all valid rewrites of long sentences.
+**Why two phases?** Many sentences can be fixed by a conservative word substitution. A small probe batch finds those cheaply, and the full grid is used only when it is needed.
 
 ---
 
-## Known Limitations & Future Work
+## Limitations and future work
 
-**Difficulty Model**
-- MRC imageability/familiarity and Warriner valence/arousal use neutral fallbacks — integrating these would improve accuracy for emotional and abstract vocabulary
-- Model trained on SUBTLEX-US → may underperform on domain-specific corpora (medical, legal)
-- No cross-lingual support
+- **English only.** The features, norms, prompts and models are English-specific. An Arabic extension would need new norms, features and NLI/similarity models.
+- **No human evaluation.** All results use automated metrics (difficulty reduction, hard-word density, similarity, NLI). The labels themselves come from a formula, so difficulty reduction is measured against the same formula family that trained the model. No study with dyslexic readers has been run.
+- **Small evaluation set.** Simplification quality was assessed on eight hand-picked sentences; the ablations were also small.
+- **Generative model dependency.** Candidate generation needs the Groq API (internet access, round-trip latency of roughly 1–2 s per candidate) and is bounded by the quality of LLaMA-3.3-70B.
+- **Domain terms.** For some medical, legal or scientific terms no simpler synonym preserves the meaning exactly. The system flags them but cannot always remove them.
+- **Fixed threshold.** The hard-word threshold (4.5) is global, not personalised to the reader.
+- **Sentence-level scope.** Sentences are simplified largely independently. Paragraph batching only partly addresses cross-sentence context.
+- **Plain text only.** No PDF, DOCX or EPUB input yet.
 
-**Simplifier**
-- Groq API latency dominates end-to-end time; 10 candidates ≈ 10–15s per sentence
-- NLI model runs on CPU; moving to GPU halves the gate latency
-- No caching of candidate outputs across similar sentences
-- Prompt suite is English-only
-
-**Evaluation**
-- No human evaluation loop; difficulty reduction is measured against the same composite formula used for training
-- No A/B testing with actual dyslexic readers
-- SARI score (precision/recall on word changes) not currently computed
-
-**Personalization**
-- No per-user difficulty calibration — threshold is global (5.0)
-- No reading history or adaptive difficulty profile
+Planned directions: a user study with dyslexic readers, a personalised difficulty profile, Arabic support, a locally hosted fine-tuned simplifier to remove the API dependency, and structured document input.
