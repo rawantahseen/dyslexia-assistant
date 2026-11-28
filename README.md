@@ -276,9 +276,12 @@ python -m venv venv && source venv/bin/activate
 pip install -r ai/requirements.txt
 ```
 
-**Model weights.** Download `difficulty_model_v2.pt` and place it in `ai/models/`:
+**Model weights (about 440 MB).** Download `difficulty_model_v2.pt` from the [v2.0 release](https://github.com/rawantahseen/dyslexia-assistant/releases/tag/v2.0) and place it in `ai/models/`:
 
-> `<ADD DOWNLOAD LINK HERE>`
+```bash
+curl -L -o ai/models/difficulty_model_v2.pt \
+  https://github.com/rawantahseen/dyslexia-assistant/releases/download/v2.0/difficulty_model_v2.pt
+```
 
 Or train it yourself (see [Retraining](#retraining-the-difficulty-model)).
 
