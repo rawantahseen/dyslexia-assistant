@@ -1,15 +1,24 @@
-fastapi==0.115.0
-uvicorn==0.30.0
-pydantic==2.0.0
-python-dotenv==1.0.0
+# Web API
+fastapi>=0.115,<1.0
+uvicorn>=0.30
+pydantic>=2.5
+python-dotenv>=1.0
+
+# Difficulty model and scorer
+torch>=2.0
+transformers>=4.40
 numpy
-pandas
 scikit-learn
-xgboost
-sentence-transformers
+wordfreq
 pyphen
+nltk
+
+# Simplifier
 groq
+sentence-transformers
 textstat
-tqdm
+
+# Dataset construction notebook
+pandas
 openpyxl
-joblib
+tqdm
